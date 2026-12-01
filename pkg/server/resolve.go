@@ -190,7 +190,7 @@ func candidateURLs(scores scoring.Scores, scheme string) []string {
 
 // resolveMirrorlist normalizes its repository path using the same snapshot as
 // site configuration. Path blacklists and whitelists intentionally do not apply.
-func (s *Server) resolveMirrorlist(ctx context.Context, meta requestmeta.RequestMeta, apt, officialIndex bool) (list mirrorlist, err error) {
+func (s *Server) resolveMirrorlist(ctx context.Context, meta requestmeta.RequestMeta, officialIndex bool) (list mirrorlist, err error) {
 	s.configMu.RLock()
 	defer s.configMu.RUnlock()
 	if meta.CName == "" {
@@ -201,7 +201,7 @@ func (s *Server) resolveMirrorlist(ctx context.Context, meta requestmeta.Request
 	if err != nil {
 		return list, err
 	}
-	if apt && meta.Tail != "" {
+	if officialIndex && meta.Tail != "" {
 		return list, ErrMirrorlistNotFound
 	}
 	decodedTail, err := url.PathUnescape(meta.Tail)
@@ -213,7 +213,7 @@ func (s *Server) resolveMirrorlist(ctx context.Context, meta requestmeta.Request
 		return list, ErrInvalidPath
 	}
 	global := s.mirrorzd.Mirrorlist(meta.CName)
-	if apt && officialIndex {
+	if officialIndex {
 		if global.OfficialURL == "" {
 			return list, ErrOfficialIndexUnsupported
 		}

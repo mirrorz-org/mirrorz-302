@@ -225,7 +225,7 @@ add `"mirrorlist_paths": {"raspberrypi": "/raspberrypi/debian"}` at the site
 configuration's top level to appear in that repository's lists. These paths
 are complete repository roots relative to the endpoint, and declare that the
 client can append repository paths directly. Arbitrary file rewrites cannot
-be represented by a mirrorlist. RPM appends its requested directory to the
+be represented by a mirrorlist. APT and RPM append the requested directory to the
 declared root; a blacklist does not remove a site with a declared root.
 
 Global normalization also applies to the repository portion of mirrorlist
@@ -298,6 +298,19 @@ Components: main
 
 The APT response assigns `priority:1` to the highest-scoring URL and increasing
 priority numbers to the remaining fallback URLs.
+
+If a mirror hosts several APT repositories under one cname, append the repository
+directory to the mirrorlist URL. For example, use the matching entry for
+Proxmox VE or Proxmox Backup Server on Debian trixie:
+
+```text
+deb [signed-by=/usr/share/keyrings/proxmox-archive-keyring.gpg] mirror+https://mirrors.cernet.edu.cn/api/apt/mirrorlist/proxmox/debian/pve trixie pve-no-subscription
+deb [signed-by=/usr/share/keyrings/proxmox-archive-keyring.gpg] mirror+https://mirrors.cernet.edu.cn/api/apt/mirrorlist/proxmox/debian/pbs trixie pbs-no-subscription
+```
+
+Both lists use the `proxmox` mirror ranking. Each URL in the response points to
+the selected product's APT root. The `official_index=1` option requires a bare
+cname with a configured official URL.
 
 Global mirrorlist configs are configured in `sites/global.json`, alongside
 `redirects`. Keys are canonical repository names; both fields are optional:

@@ -209,6 +209,27 @@ func TestRPMMirrorlistAppendsExpandedRepositoryPath(t *testing.T) {
 	assert.Equal(t, 1, queries, "repository tails should not create separate candidate cache entries")
 }
 
+func TestAPTProxmoxSubrepositoriesShareMonitorData(t *testing.T) {
+	var queries atomic.Int32
+	s, closeServer := newMirrorlistTestServer(t, 300, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries.Add(1)
+		assert.Contains(t, r.URL.Query().Get("params"), `"cname":"proxmox"`)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(strings.ReplaceAll(mirrorlistInfluxResponse, "repo", "proxmox")))
+	}))
+	defer closeServer()
+	patchRedirectSite(t, s, "ustc", map[string]any{"mirrorlist_paths": map[string]string{"proxmox": "/custom-root"}})
+
+	for _, product := range []string{"pve", "pbs"} {
+		tail := "/debian/" + product
+		w := redirectGet(s, "/api/apt/mirrorlist/proxmox"+tail)
+		require.Equal(t, http.StatusOK, w.Code)
+		assert.Equal(t, "https://near.example.com/proxmox"+tail+"/\tpriority:1\n"+
+			"https://ustc.example.com/custom-root"+tail+"/\tpriority:2\n", w.Body.String())
+	}
+	assert.EqualValues(t, 1, queries.Load())
+}
+
 func TestGenericMirrorlistContentNegotiation(t *testing.T) {
 	s, closeServer := newMirrorlistTestServer(t, 300, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -262,14 +283,8 @@ func TestMirrorlistRequestValidation(t *testing.T) {
 	assert.Equal(t, http.StatusMethodNotAllowed, post.Code)
 	assert.Equal(t, "GET, HEAD", post.Header().Get("Allow"))
 
-	for _, path := range []string{
-		"/api/apt/mirrorlist/",
-		"/api/apt/mirrorlist/repo/extra",
-	} {
-		w := httptest.NewRecorder()
-		s.ServeHTTP(w, mirrorlistRequest(http.MethodGet, path))
-		assert.Equal(t, http.StatusNotFound, w.Code, path)
-	}
+	w := redirectGet(s, "/api/apt/mirrorlist/")
+	assert.Equal(t, http.StatusNotFound, w.Code)
 }
 
 func TestRepositoryNotFound(t *testing.T) {

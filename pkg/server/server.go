@@ -158,7 +158,7 @@ func (s *Server) handleMirrorlist(w http.ResponseWriter, r *http.Request, endpoi
 	ctx := context.WithValue(r.Context(), tracing.Key, tracing.NewTracer(false))
 	apt := endpoint == aptMirrorlist
 	officialIndex := apt && r.URL.Query().Get("official_index") == "1"
-	list, err := s.resolveMirrorlist(ctx, meta, apt, officialIndex)
+	list, err := s.resolveMirrorlist(ctx, meta, officialIndex)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrOfficialIndexUnsupported):
