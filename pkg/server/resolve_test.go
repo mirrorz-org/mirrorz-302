@@ -73,12 +73,13 @@ func TestCalcDeltaCutoff(t *testing.T) {
 	as.Equal(-8, calcDeltaCutoff(payload))
 }
 func TestOutdatedReasonAbsoluteLimit(t *testing.T) {
-	s := &Server{maxRepoStaleness: DefaultMaxRepoStaleness}
+	cutoffs := deltaCutoffs{absolute: -DefaultMaxRepoStaleness, dynamic: -2_000_000}
 
-	assert.Empty(t, s.outdatedReason(-DefaultMaxRepoStaleness, -2_000_000))
-	assert.Contains(t, s.outdatedReason(-DefaultMaxRepoStaleness-1, -2_000_000), "absolute")
-	assert.Contains(t, s.outdatedReason(-100, -99), "dynamic")
-	assert.Empty(t, s.outdatedReason(0, -1))
+	assert.Empty(t, cutoffs.outdatedReason(-DefaultMaxRepoStaleness))
+	assert.Contains(t, cutoffs.outdatedReason(-DefaultMaxRepoStaleness-1), "absolute")
+	cutoffs.dynamic = -99
+	assert.Contains(t, cutoffs.outdatedReason(-100), "dynamic")
+	assert.Empty(t, cutoffs.outdatedReason(0))
 }
 
 func TestNewServerDefaultsMaxRepoStaleness(t *testing.T) {
@@ -157,7 +158,7 @@ func TestDeltaCutoffIgnoresAbsolutelyOutdatedMirrors(t *testing.T) {
 		Scheme: "https",
 	}
 	// Never-synced repositories are reported as O0000000001, i.e. delta is
-	// about -now; three of them overflow the squared sum in calcDeltaCutoff.
+	// about -now. They should not influence the cutoff for fresh mirrors.
 	res := influxdb.Result{
 		{Mirror: "A", Value: -10},
 		{Mirror: "B", Value: -10},
@@ -166,34 +167,47 @@ func TestDeltaCutoffIgnoresAbsolutelyOutdatedMirrors(t *testing.T) {
 		{Mirror: "E", Value: -1788252709},
 	}
 
-	eligible := s.eligibleForRequest(res, meta)
-	require.Len(t, eligible, 2)
-	assert.Equal(t, -10, calcDeltaCutoff(eligible))
+	assert.Equal(t, -10, s.requestDeltaCutoffs(res, meta).dynamic)
 }
 
-func TestResolveExistRejectsAbsolutelyOutdatedMirror(t *testing.T) {
+func TestStalenessFallbackUsesRequestEligibleMirrors(t *testing.T) {
 	dir := t.TempDir()
-	content := `{
-  "abbrs": ["A"],
-  "endpoints": [{
-    "label": "a",
-    "resolve": "a.example.com",
-    "public": true,
-    "filter": ["V4", "SSL"],
-    "range": []
-  }]
-}`
-	writeSiteConfig(t, dir, "a", content)
+	writeSiteConfig(t, dir, "stale", `{"abbrs":["A","B","C","D","E","F"],"endpoints":[
+		{"label":"stale","resolve":"stale.example.com","public":true,"filter":["V4","V6","SSL"]}
+	]}`)
+	writeSiteConfig(t, dir, "fresh", `{"abbrs":["FRESH"],"endpoints":[
+		{"label":"fresh","resolve":"fresh.example.com","public":true,"filter":["V6","SSL"]}
+	]}`)
 	db := mirrorzdb.NewMirrorZDatabase()
 	require.NoError(t, db.Load(dir))
 	s := &Server{mirrorzd: db, maxRepoStaleness: DefaultMaxRepoStaleness}
-	meta := requestmeta.RequestMeta{IP: net.ParseIP("192.0.2.1"), Scheme: "https"}
+	meta := requestmeta.RequestMeta{CName: "ubuntu", IP: net.ParseIP("192.0.2.1"), Scheme: "https"}
 	ctx := context.WithValue(context.Background(), tracing.Key, tracing.NewTracer(false))
-	res := influxdb.Result{{Mirror: "A", Value: -DefaultMaxRepoStaleness - 1, Path: "/ubuntu"}}
 
-	resolve, repo := s.ResolveExist(ctx, res, "a.example.com", meta)
+	// Large, nearly equal deltas occur for repositories last synced near the Unix epoch.
+	res := influxdb.Result{{Mirror: "FRESH", Value: -DefaultMaxRepoStaleness}}
+	for _, abbr := range []string{"A", "B", "C", "D", "E", "F"} {
+		res = append(res, influxdb.Item{Mirror: abbr, Value: -1788252709, Path: "/ubuntu"})
+	}
+	res[len(res)-1].Value -= 10 // Dynamic outlier, even among stale mirrors.
+
+	scores := s.resolveBest(ctx, res, meta, 0)
+	var mirrors []string
+	for _, score := range scores {
+		mirrors = append(mirrors, score.Abbr)
+	}
+	assert.ElementsMatch(t, []string{"A", "B", "C", "D", "E"}, mirrors)
+	resolve, repo := s.ResolveExist(ctx, res, "stale.example.com", meta)
+	assert.Equal(t, "stale.example.com", resolve)
+	assert.Equal(t, "/ubuntu", repo)
+
+	// A matching mirror exactly at the limit suppresses the fallback.
+	meta.IP = net.ParseIP("2001:db8::1")
+	scores = s.resolveBest(ctx, res, meta, 0)
+	require.Len(t, scores, 1)
+	assert.Equal(t, "FRESH", scores[0].Abbr)
+	resolve, _ = s.ResolveExist(ctx, res, "stale.example.com", meta)
 	assert.Empty(t, resolve)
-	assert.Empty(t, repo)
 }
 
 func TestResolveBestUsesUnknownOnlyAsFallback(t *testing.T) {

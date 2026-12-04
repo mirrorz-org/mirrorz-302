@@ -265,29 +265,35 @@ type mirrorlist struct {
 }
 
 func calcDeltaCutoff(res influxdb.Result) int {
-	var sum, squareSum, n int
+	var sum float64
+	var n int
 	for _, item := range res {
 		if item.Value >= 0 {
 			continue
 		}
-		sum += item.Value
-		squareSum += item.Value * item.Value
+		sum += float64(item.Value)
 		n++
 	}
 	if n == 0 {
 		return 0
 	}
-	mean := float64(sum) / float64(n)
-	stdev := math.Sqrt(float64(squareSum)/float64(n) - mean*mean)
+	mean := sum / float64(n)
+	// Center the deltas before squaring. Stale mirrors can have large,
+	// nearly identical deltas when their last sync was near the Unix epoch.
+	var squaredDeviations float64
+	for _, item := range res {
+		if item.Value < 0 {
+			diff := float64(item.Value) - mean
+			squaredDeviations += diff * diff
+		}
+	}
+	stdev := math.Sqrt(squaredDeviations / float64(n))
 	return int(math.Round(mean - 2*stdev))
 }
 
 func (s *Server) eligibleForRequest(res influxdb.Result, meta requestmeta.RequestMeta) influxdb.Result {
 	eligible := make(influxdb.Result, 0, len(res))
 	for _, item := range res {
-		if item.Value < -s.maxRepoStaleness {
-			continue
-		}
 		endpoints, ok := s.mirrorzd.Lookup(item.Mirror)
 		if !ok {
 			continue
@@ -302,12 +308,34 @@ func (s *Server) eligibleForRequest(res influxdb.Result, meta requestmeta.Reques
 	return eligible
 }
 
-func (s *Server) outdatedReason(delta, dynamicCutoff int) string {
-	if delta < -s.maxRepoStaleness {
-		return fmt.Sprintf("absolute (delta=%d, limit=%d)", delta, -s.maxRepoStaleness)
+type deltaCutoffs struct {
+	absolute int // zero when all matching mirrors exceed the configured limit
+	dynamic  int
+}
+
+func (s *Server) requestDeltaCutoffs(res influxdb.Result, meta requestmeta.RequestMeta) deltaCutoffs {
+	eligible := s.eligibleForRequest(res, meta)
+	absolute := -s.maxRepoStaleness
+	// Compact the request-local slice in place. If every item is stale,
+	// the loop leaves eligible intact for the fallback calculation.
+	fresh := eligible[:0]
+	for _, item := range eligible {
+		if item.Value >= absolute {
+			fresh = append(fresh, item)
+		}
 	}
-	if delta < dynamicCutoff {
-		return fmt.Sprintf("dynamic (delta=%d, cutoff=%d)", delta, dynamicCutoff)
+	if len(fresh) > 0 {
+		return deltaCutoffs{absolute: absolute, dynamic: calcDeltaCutoff(fresh)}
+	}
+	return deltaCutoffs{dynamic: calcDeltaCutoff(eligible)}
+}
+
+func (c deltaCutoffs) outdatedReason(delta int) string {
+	if c.absolute != 0 && delta < c.absolute {
+		return fmt.Sprintf("absolute (delta=%d, limit=%d)", delta, c.absolute)
+	}
+	if delta < c.dynamic {
+		return fmt.Sprintf("dynamic (delta=%d, cutoff=%d)", delta, c.dynamic)
 	}
 	return ""
 }
@@ -342,8 +370,8 @@ func (s *Server) resolveBestAll(ctx context.Context, meta requestmeta.RequestMet
 // Resolves the best mirror for the given request.
 func (s *Server) resolveBest(ctx context.Context, res influxdb.Result, meta requestmeta.RequestMeta, mode int) (scores scoring.Scores) {
 	tracer := ctx.Value(tracing.Key).(tracing.Tracer)
-	deltaCutoff := calcDeltaCutoff(s.eligibleForRequest(res, meta))
-	tracer.Printf("outdated thresholds: dynamic=%d absolute=%d\n", deltaCutoff, -s.maxRepoStaleness)
+	cutoffs := s.requestDeltaCutoffs(res, meta)
+	tracer.Printf("outdated thresholds: dynamic=%d absolute=%d\n", cutoffs.dynamic, cutoffs.absolute)
 
 	for _, item := range res {
 		abbr := item.Mirror
@@ -355,7 +383,7 @@ func (s *Server) resolveBest(ctx context.Context, res influxdb.Result, meta requ
 		var scoresEndpoints scoring.Scores
 		for _, endpoint := range endpoints {
 			tracer.Printf("  endpoint: %s %s %s %s\n", endpoint.Resolve, endpoint.Label, endpoint.RangeRegion, endpoint.RangeISP)
-			if reason := s.outdatedReason(item.Value, deltaCutoff); reason != "" {
+			if reason := cutoffs.outdatedReason(item.Value); reason != "" {
 				tracer.Printf("    error: outdated: %s\n", reason)
 				continue
 			}
@@ -401,7 +429,7 @@ func (s *Server) resolveBest(ctx context.Context, res influxdb.Result, meta requ
 // ResolveExist refreshes a stale cached result
 func (s *Server) ResolveExist(ctx context.Context, res influxdb.Result, oldResolve string, meta requestmeta.RequestMeta) (resolve string, repo string) {
 	tracer := ctx.Value(tracing.Key).(tracing.Tracer)
-	deltaCutoff := calcDeltaCutoff(s.eligibleForRequest(res, meta))
+	cutoffs := s.requestDeltaCutoffs(res, meta)
 
 outerLoop:
 	for _, item := range res {
@@ -421,7 +449,7 @@ outerLoop:
 					tracer.Printf("  error: unknown repository is fallback only\n")
 					continue
 				}
-				if reason := s.outdatedReason(item.Value, deltaCutoff); reason != "" {
+				if reason := cutoffs.outdatedReason(item.Value); reason != "" {
 					tracer.Printf("  error: outdated: %s\n", reason)
 					continue
 				}

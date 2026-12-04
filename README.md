@@ -408,9 +408,11 @@ each URL. RPM metalink output is not currently provided.
 Both endpoints accept `GET` and `HEAD`. Query parameters such as DNF's
 `countme` are accepted but are not copied into the returned repository URLs.
 
-Repository mirrors whose monitor delta is more negative than either the dynamic
-outlier cutoff or `max-repo-staleness` are excluded from scoring. The latter is
-configured in seconds and defaults to 172800 (48 hours).
+The resolver excludes mirrors whose reported sync lag exceeds
+`max-repo-staleness` (in seconds, default 172800 or 48 hours). If every mirror
+matching the request exceeds that limit, the resolver considers those mirrors
+again. In either case, it calculates the dynamic outlier cutoff from the
+remaining candidates and excludes mirrors below that cutoff before scoring.
 
 Monitor results are sorted by their latest data timestamp. A mirror whose data
 is at least five minutes older than the newest mirror is treated as offline and
